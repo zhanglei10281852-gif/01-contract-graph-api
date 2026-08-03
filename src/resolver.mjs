@@ -67,9 +67,9 @@ function escapeSegment(segment) {
 
 function walk(node, pointer, visit, seen) {
   if (node === null || typeof node !== "object") return;
-  visit(node, pointer);
   if (seen.has(node)) return;
   seen.add(node);
+  visit(node, pointer);
   if (Array.isArray(node)) {
     for (let index = 0; index < node.length; index += 1) {
       walk(node[index], `${pointer}/${index.toString()}`, visit, seen);

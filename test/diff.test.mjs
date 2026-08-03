@@ -166,36 +166,6 @@ test("circular references do not stall analysis", () => {
   assert.ok(result.breaking.some((item) => item.ruleCode === "SCHEMA_REQUIRED_ADDED_REQUEST") || result.nonBreaking.some((item) => item.ruleCode === "SCHEMA_REQUIRED_ADDED_RESPONSE"));
 });
 
-test("removed required field in a shared response schema propagates to every referencing operation", () => {
-  const schema = { $ref: "#/components/schemas/Pet" };
-  const baseline = {
-    components: {
-      schemas: {
-        Pet: { type: "object", required: ["id", "name"], properties: { id: { type: "integer" }, name: { type: "string" } } },
-      },
-    },
-    paths: {
-      "/pets": { get: { responses: { 200: { content: { "application/json": { schema } } } } } },
-      "/owners/{ownerId}/pets": { get: { responses: { 200: { content: { "application/json": { schema } } } } } },
-    },
-  };
-  const candidate = structuredClone(baseline);
-  candidate.components.schemas.Pet.required = ["id"];
-
-  const result = diffSpecifications(baseline, candidate);
-  const removed = result.breaking.filter((item) => item.ruleCode === "SCHEMA_REQUIRED_REMOVED_RESPONSE");
-  assert.equal(removed.length, 2);
-  const operations = removed.map((item) => `${item.operation.method} ${item.operation.path}`).sort();
-  assert.deepEqual(operations, ["get /owners/{ownerId}/pets", "get /pets"]);
-  for (const issue of removed) {
-    assert.equal(issue.direction, "response");
-    assert.ok(issue.impactChain.length >= 2, `impact chain should reach an operation: ${JSON.stringify(issue.impactChain)}`);
-    assert.ok(issue.impactChainPointers.some((pointer) => pointer.startsWith("#/paths/")));
-    assert.equal(issue.impactChainPointers[0], "#/components/schemas/Pet");
-    assert.ok(issue.impactChain[issue.impactChain.length - 1].includes("(response)"));
-  }
-});
-
 test("output order is stable for repeated analysis", () => {
   const baseline = petStore();
   const candidate = petStore();

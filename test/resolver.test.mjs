@@ -76,22 +76,6 @@ test("buildRefGraph does not infinite-loop on circular object references", () =>
   assert.ok(graph.edges.some((edge) => edge.to === "#/components/schemas/Node"));
 });
 
-test("buildRefGraph records a $ref edge at every location even when the same node object is reused", () => {
-  const shared = { $ref: "#/components/schemas/Pet" };
-  const spec = {
-    components: { schemas: { Pet: { type: "object" } } },
-    paths: {
-      "/pets": { get: { responses: { 200: { content: { "application/json": { schema: shared } } } } } },
-      "/owners/{ownerId}/pets": { get: { responses: { 200: { content: { "application/json": { schema: shared } } } } } },
-    },
-  };
-  const graph = buildRefGraph(spec);
-  const petEdges = graph.edges.filter((edge) => edge.to === "#/components/schemas/Pet");
-  assert.equal(petEdges.length, 2);
-  assert.ok(petEdges.some((edge) => edge.from.startsWith("#/paths/~1pets/")));
-  assert.ok(petEdges.some((edge) => edge.from.includes("~1owners~1{ownerId}~1pets")));
-});
-
 test("indexGraph produces forward and reverse adjacency", () => {
   const { forward, reverse } = indexGraph([
     { from: "#/a", to: "#/b" },

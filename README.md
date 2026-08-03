@@ -1,6 +1,6 @@
 # 接口契约图谱 API
 
-用于本地比较两个 OpenAPI 3.x 文档的 Node.js 服务，支持共享模型、组合模型（`allOf`/`oneOf`/`anyOf`）、循环引用与引用传播分析，并保留稳定的 JSON 输出契约。
+用于本地比较 OpenAPI 3.x 文档的 Node.js 服务，支持共享模型、组合模型（`allOf`/`oneOf`/`anyOf`）、循环引用和本地 `$ref` 解析。仅使用 Node.js 标准库，不读取网络 URL，只接受请求体中的 JSON 文档。
 
 ```bash
 npm start
@@ -8,84 +8,160 @@ curl http://127.0.0.1:4101/health
 npm test
 ```
 
-服务不读取网络 URL，只接受请求体中的 JSON 文档，仅使用 Node.js 标准库。
+## 接口
 
-## `POST /api/diff`
+### GET /health
 
-提交一组基准文档与候选文档，返回兼容性结论。
+返回服务状态。
 
-请求体：
+### POST /api/diff
+
+比较单组基准文档与候选文档。
+
+**请求体：**
 
 ```json
 {
-  "baseline": { "openapi": "3.0.0", "paths": {} },
-  "candidate": { "openapi": "3.0.0", "paths": {} }
+  "baseline": { "paths": { ... } },
+  "candidate": { "paths": { ... } }
 }
 ```
 
-响应顶层固定为 `breaking`、`nonBreaking`、`warnings`、`stats`。每条结论包含稳定规则编号 `ruleNumber`、变更前后指针 `pointerBefore`/`pointerAfter`、受影响接口 `operation`、方向 `direction`（request/response）以及从组件到接口的完整影响链 `impactChain`/`impactChainPointers`。
-
-## `POST /api/diff/batch`
-
-一次提交多组比较，结果顺序与请求顺序一致，并给出整批汇总。每个 item 必须带 `candidate`，基准可以直接用 `baseline` 提供，也可以通过 `baselineFrom` 指向本批次另一个 item 的 `id` 来复用，避免重复提交相同基准。
-
-请求体：
+**响应：**
 
 ```json
 {
-  "items": [
+  "breaking": [ ... ],
+  "nonBreaking": [ ... ],
+  "warnings": [ ... ],
+  "stats": { "breaking": 0, "nonBreaking": 0, "warnings": 0 }
+}
+```
+
+每条结论包含 `ruleCode`、`ruleNumber`、`severity`、`pointerBefore`、`pointerAfter`、`detail`、`operation`、`direction`、`impactChain` 和 `impactChainPointers`。
+
+### POST /api/diff/batch
+
+一次提交多组比较任务，按请求顺序返回结果。
+
+**请求体：**
+
+```json
+{
+  "jobs": [
     {
-      "id": "base-v1",
-      "baseline": { "paths": { "/pets": { "get": { "responses": { "200": {} } }, "post": { "responses": { "201": {} } } } } },
-      "candidate": { "paths": { "/pets": { "get": { "responses": { "200": {} } } } } }
+      "id": "v1-to-v2",
+      "baseline": { "paths": { "/pets": { "get": { "responses": { "200": {} } } } } },
+      "candidate": { "paths": {} }
     },
     {
-      "id": "reuse-v1",
-      "baselineFrom": "base-v1",
-      "candidate": { "paths": { "/pets": { "get": { "responses": { "200": {} } } }, "/new": { "get": { "responses": { "200": {} } } } } }
+      "id": "v1-to-v3",
+      "baselineFrom": "v1-to-v2",
+      "candidate": { "paths": { "/pets": { "get": { "responses": { "200": {} } } } } }
     }
   ]
 }
 ```
 
-`baselineFrom` 支持多级引用与前向引用，复用得到的基准与直接传入时产生逐字一致的单组 diff 结果。未显式提供 `id` 的组使用其下标字符串作为标识，可被其他组引用。
+每个 job 必须提供 `candidate`，并通过以下任一方式提供基准：
 
-响应：
+- `baseline`：直接传入基准文档对象（与 `/api/diff` 一致）。
+- `baselineFrom`：指向本批次中另一个带有可解析基准的 job 的 `id`，支持多级传递和前向引用。复用得到的基准与直接传入时产生逐字一致的 diff 结果。
+
+两者不能同时出现，也不能同时缺失。
+
+**响应：**
 
 ```json
 {
   "results": [
-    { "id": "base-v1", "status": "success", "result": { "breaking": [], "nonBreaking": [], "warnings": [], "stats": {} } },
-    { "id": "reuse-v1", "status": "success", "result": { "breaking": [], "nonBreaking": [], "warnings": [], "stats": {} } }
+    {
+      "id": "v1-to-v2",
+      "status": "success",
+      "breaking": [ ... ],
+      "nonBreaking": [ ... ],
+      "warnings": [ ... ],
+      "stats": { "breaking": 1, "nonBreaking": 0, "warnings": 0 }
+    },
+    {
+      "id": "v1-to-v3",
+      "status": "success",
+      "breaking": [ ... ],
+      "nonBreaking": [ ... ],
+      "warnings": [ ... ],
+      "stats": { "breaking": 0, "nonBreaking": 0, "warnings": 0 }
+    }
   ],
-  "summary": { "total": 2, "succeeded": 2, "failed": 0, "breaking": 0, "nonBreaking": 0, "warnings": 0 }
+  "summary": {
+    "total": 2,
+    "succeeded": 2,
+    "failed": 0,
+    "breaking": 1,
+    "nonBreaking": 0,
+    "warnings": 0
+  }
 }
 ```
 
-某一组失败不影响其他组；失败组 `status` 为 `error` 并带结构化 `error`，同时返回空结果骨架。组内无法解析的本地/外部引用属于该组的 `warnings`，不会让整组失败。
+#### 局部失败
 
-错误示例：
+某一组输入无效或引用无法解析时，只影响该组（以及依赖它的组），无关组继续完成。失败项返回 `status: "error"`、稳定的 `errorCode` 和人类可读的 `error`：
 
 ```json
 {
-  "id": "cyclic-a",
-  "status": "error",
-  "error": {
-    "code": "BASELINE_REFERENCE_CYCLE",
-    "message": "baselineFrom 引用形成了环",
-    "detail": { "cycle": ["cyclic-a", "cyclic-b", "cyclic-a"] }
-  },
-  "result": { "breaking": [], "nonBreaking": [], "warnings": [], "stats": { "breaking": 0, "nonBreaking": 0, "warnings": 0 } }
+  "results": [
+    {
+      "id": "a",
+      "status": "error",
+      "errorCode": "BASELINE_CONFLICT",
+      "error": "不能同时提供 baseline 和 baselineFrom"
+    },
+    {
+      "id": "b",
+      "status": "error",
+      "errorCode": "BASELINE_REF_NOT_FOUND",
+      "error": "baselineFrom 指向的 id 不存在",
+      "ref": "nonexistent"
+    },
+    {
+      "id": "c",
+      "status": "error",
+      "errorCode": "BASELINE_CIRCULAR",
+      "error": "baselineFrom 依赖形成了环",
+      "chain": ["a", "b", "a"]
+    },
+    {
+      "id": "d",
+      "status": "error",
+      "errorCode": "BASELINE_REF_FAILED",
+      "error": "baselineFrom 引用的目标未能解析基准",
+      "ref": "a",
+      "cause": "BASELINE_CONFLICT"
+    }
+  ],
+  "summary": { "total": 4, "succeeded": 0, "failed": 4, "breaking": 0, "nonBreaking": 0, "warnings": 0 }
 }
 ```
 
-基准复用相关的稳定错误码：
+#### 批量错误码
 
-- `BASELINE_CONFLICT`：同时提供了 `baseline` 与 `baselineFrom`
-- `BASELINE_MISSING`：`baseline` 与 `baselineFrom` 都缺失
-- `BASELINE_REFERENCE_NOT_FOUND`：`baselineFrom` 指向的 `id` 不存在
-- `BASELINE_REFERENCE_AMBIGUOUS`：`baselineFrom` 指向的 `id` 在批次内不唯一
-- `BASELINE_REFERENCE_CYCLE`：`baselineFrom` 引用自身或形成环（含 `detail.cycle`）
-- `BASELINE_DEPENDENCY_FAILED`：`baselineFrom` 指向的目标组本身无法提供基准（含 `detail.reason`）
-- `CANDIDATE_MISSING`：该组缺少 `candidate` 文档对象
-- `ANALYSIS_FAILED`：分析过程中抛出异常
+| errorCode | 含义 |
+|---|---|
+| `INVALID_JOB` | 任务项不是对象 |
+| `DUPLICATE_ID` | 批次内存在重复的 id |
+| `BASELINE_CONFLICT` | 同时提供了 `baseline` 和 `baselineFrom` |
+| `BASELINE_MISSING` | `baseline` 和 `baselineFrom` 都未提供 |
+| `CANDIDATE_MISSING` | 缺少 `candidate` 或不是对象 |
+| `BASELINE_REF_NOT_FOUND` | `baselineFrom` 指向的 id 在批次中不存在 |
+| `BASELINE_CIRCULAR` | `baselineFrom` 依赖链形成了环 |
+| `BASELINE_REF_FAILED` | `baselineFrom` 指向的目标自身解析基准失败 |
+| `DIFF_FAILED` | diff 分析过程中抛出异常 |
+
+## 模块结构
+
+- [src/resolver.mjs](src/resolver.mjs)：JSON Pointer 解析、本地 `$ref` 图构建、循环安全遍历。
+- [src/rules.mjs](src/rules.mjs)：类型、必填、可空、枚举、`allOf`/`oneOf`/`anyOf` 等兼容性规则，区分请求/响应方向。
+- [src/impact.mjs](src/impact.mjs)：从组件沿引用反向传播到具体接口操作，生成完整影响链。
+- [src/diff.mjs](src/diff.mjs)：编排单组比较，输出 `breaking`/`nonBreaking`/`warnings`/`stats`。
+- [src/batch.mjs](src/batch.mjs)：批量任务编排、基准复用依赖解析、局部失败隔离。
+- [src/server.mjs](src/server.mjs)：HTTP 路由。

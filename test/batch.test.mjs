@@ -1,223 +1,332 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { diffBatch } from "../src/batch.mjs";
-import { diffSpecifications } from "../src/diff.mjs";
+import { diffBatch, errorCodes } from "../src/batch.mjs";
 
-const base = { paths: { "/pets": { get: { responses: { 200: {} } } } } };
-const candidateAdded = { paths: { "/pets": { get: { responses: { 200: {} } } }, "/new": { get: { responses: { 200: {} } } } } };
-const candidateRemovedOp = { paths: { "/pets": { get: { responses: { 200: {} } } } } };
-const breakingBase = { paths: { "/pets": { get: { responses: { 200: {} } }, post: { responses: { 201: {} } } } } };
-
-function directItem(id, baseline, candidate) {
-  return { id, baseline, candidate };
+function simplePair(baselinePaths = {}, candidatePaths = {}) {
+  return { baseline: { paths: baselinePaths }, candidate: { paths: candidatePaths } };
 }
 
-test("direct baseline works exactly like the single-group API", () => {
-  const batch = diffBatch({ items: [directItem("a", base, candidateAdded)] });
-  const single = diffSpecifications(base, candidateAdded);
-  assert.equal(batch.results[0].status, "success");
-  assert.deepEqual(batch.results[0].result, single);
-  assert.deepEqual(Object.keys(batch.results[0].result).sort(), ["breaking", "nonBreaking", "stats", "warnings"]);
+function baselineDoc(paths = {}) {
+  return { paths };
+}
+function candidateDoc(paths = {}) {
+  return { paths };
+}
+
+test("rejects a request body without a jobs array", () => {
+  assert.throws(() => diffBatch({}), /jobs 数组/);
+  assert.throws(() => diffBatch(null), /jobs 数组/);
+  assert.throws(() => diffBatch({ jobs: {} }), /jobs 数组/);
 });
 
-test("one-level baselineFrom reuse produces a byte-identical result to passing baseline directly", () => {
-  const direct = diffBatch({ items: [directItem("a", base, candidateAdded)] });
-  const reused = diffBatch({
-    items: [
-      directItem("base", base, candidateAdded),
-      { id: "b", baselineFrom: "base", candidate: candidateAdded },
+test("returns an empty summary for an empty job list", () => {
+  const result = diffBatch({ jobs: [] });
+  assert.deepEqual(result.results, []);
+  assert.deepEqual(result.summary, { total: 0, succeeded: 0, failed: 0, breaking: 0, nonBreaking: 0, warnings: 0 });
+});
+
+test("each successful group returns the same shape as POST /api/diff", () => {
+  const result = diffBatch({
+    jobs: [
+      simplePair(
+        { "/pets": { get: { responses: { 200: {} } } } },
+        { "/pets": { get: { responses: { 200: {} } } } },
+      ),
     ],
   });
-  assert.equal(reused.results[1].status, "success");
-  assert.deepEqual(reused.results[1].result, direct.results[0].result);
-  assert.equal(JSON.stringify(reused.results[1].result), JSON.stringify(direct.results[0].result));
+  assert.equal(result.results.length, 1);
+  const group = result.results[0];
+  assert.equal(group.status, "success");
+  assert.deepEqual(Object.keys(group).sort(), ["breaking", "id", "nonBreaking", "stats", "status", "warnings"]);
+  assert.deepEqual(Object.keys(group.stats).sort(), ["breaking", "nonBreaking", "warnings"]);
+  assert.equal(result.summary.succeeded, 1);
+  assert.equal(result.summary.failed, 0);
 });
 
-test("multi-level baselineFrom resolves transitively", () => {
-  const batch = diffBatch({
-    items: [
-      { id: "leaf", baselineFrom: "mid", candidate: candidateAdded },
-      { id: "mid", baselineFrom: "root", candidate: candidateAdded },
-      { id: "root", baseline: base, candidate: candidateAdded },
+test("preserves request order and assigns stable ids from the id field", () => {
+  const result = diffBatch({
+    jobs: [
+      { id: "zebra", ...simplePair({ "/a": {} }, {}) },
+      { id: "alpha", ...simplePair({}, { "/b": { get: { responses: { 200: {} } } } }) },
+      { id: "middle", ...simplePair() },
     ],
   });
-  const expected = diffSpecifications(base, candidateAdded);
-  for (const result of batch.results) {
-    assert.equal(result.status, "success");
-    assert.deepEqual(result.result, expected);
-  }
-  assert.equal(batch.summary.failed, 0);
-  assert.equal(batch.summary.succeeded, 3);
+  assert.deepEqual(result.results.map((g) => g.id), ["zebra", "alpha", "middle"]);
+  assert.deepEqual(result.results.map((g) => g.status), ["success", "success", "success"]);
 });
 
-test("forward references are resolved regardless of item order", () => {
-  const batch = diffBatch({
-    items: [
-      { id: "first", baselineFrom: "later", candidate: candidateAdded },
-      directItem("later", base, candidateAdded),
+test("falls back to the array index as a stable id when id is absent", () => {
+  const result = diffBatch({
+    jobs: [simplePair(), simplePair()],
+  });
+  assert.deepEqual(result.results.map((g) => g.id), ["0", "1"]);
+});
+
+test("isolates a single invalid group while other groups still complete", () => {
+  const result = diffBatch({
+    jobs: [
+      simplePair({ "/pets": { get: { responses: { 200: {} } } } }, {}),
+      { id: "broken" },
+      "not-an-object",
+      { id: "good", ...simplePair() },
     ],
   });
-  assert.deepEqual(batch.results.map((r) => r.id), ["first", "later"]);
-  assert.equal(batch.results[0].status, "success");
-  assert.deepEqual(batch.results[0].result, batch.results[1].result);
+  assert.equal(result.summary.total, 4);
+  assert.equal(result.summary.succeeded, 2);
+  assert.equal(result.summary.failed, 2);
+
+  const broken = result.results.find((g) => g.id === "broken");
+  assert.equal(broken.status, "error");
+  assert.ok(typeof broken.error === "string");
+
+  const indexed = result.results[2];
+  assert.equal(indexed.id, "2");
+  assert.equal(indexed.status, "error");
+
+  const good = result.results.find((g) => g.id === "good");
+  assert.equal(good.status, "success");
+
+  const first = result.results[0];
+  assert.equal(first.status, "success");
+  assert.ok(first.breaking.some((issue) => issue.ruleCode === "PATH_REMOVED"));
 });
 
-test("baselineFrom self-reference is a cycle error", () => {
-  const batch = diffBatch({
-    items: [{ id: "a", baselineFrom: "a", candidate: candidateAdded }],
-  });
-  assert.equal(batch.results[0].status, "error");
-  assert.equal(batch.results[0].error.code, "BASELINE_REFERENCE_CYCLE");
-  assert.deepEqual(batch.results[0].error.detail.cycle, ["a", "a"]);
-});
-
-test("two-node baseline reuse cycle is reported on both members without blocking others", () => {
-  const batch = diffBatch({
-    items: [
-      { id: "a", baselineFrom: "b", candidate: candidateAdded },
-      { id: "b", baselineFrom: "a", candidate: candidateAdded },
-      directItem("ok", base, candidateAdded),
+test("a thrown error inside one group is captured and does not abort the batch", () => {
+  const ok1 = { id: "ok-1", ...simplePair() };
+  const ok2 = { id: "ok-2", ...simplePair() };
+  const throwing = {
+    get paths() {
+      throw new Error("boom");
+    },
+  };
+  const result = diffBatch({
+    jobs: [
+      ok1,
+      { id: "throws", baseline: throwing, candidate: { paths: {} } },
+      ok2,
     ],
   });
-  assert.equal(batch.results[0].error.code, "BASELINE_REFERENCE_CYCLE");
-  assert.equal(batch.results[1].error.code, "BASELINE_REFERENCE_CYCLE");
-  assert.deepEqual(batch.results[0].error.detail.cycle, ["a", "b", "a"]);
-  assert.equal(batch.results[2].status, "success");
-  assert.equal(batch.summary.failed, 2);
-  assert.equal(batch.summary.succeeded, 1);
+  assert.equal(result.summary.failed, 1);
+  assert.equal(result.summary.succeeded, 2);
+  assert.equal(result.results[1].status, "error");
+  assert.equal(result.results[1].errorCode, errorCodes.DIFF_FAILED);
+  assert.equal(result.results[1].detail, "boom");
+  assert.equal(result.results[0].status, "success");
+  assert.equal(result.results[2].status, "success");
 });
 
-test("items depending on a cycle member fail with BASELINE_DEPENDENCY_FAILED", () => {
-  const batch = diffBatch({
-    items: [
-      { id: "a", baselineFrom: "b", candidate: candidateAdded },
-      { id: "b", baselineFrom: "a", candidate: candidateAdded },
-      { id: "c", baselineFrom: "b", candidate: candidateAdded },
+test("summary aggregates breaking, nonBreaking and warning counts across groups", () => {
+  const baseline = {
+    components: { schemas: { Pet: { type: "object", properties: { id: { type: "integer" } } } } },
+    paths: {
+      "/pets": {
+        get: { responses: { 200: { content: { "application/json": { schema: { $ref: "https://example.com/x.json" } } } } } },
+      },
+    },
+  };
+  const candidate = structuredClone(baseline);
+  candidate.components.schemas.Pet.properties.id.type = "string";
+  const result = diffBatch({
+    jobs: [
+      { id: "a", baseline, candidate },
+      { id: "b", ...simplePair() },
     ],
   });
-  assert.equal(batch.results[2].status, "error");
-  assert.equal(batch.results[2].error.code, "BASELINE_DEPENDENCY_FAILED");
-  assert.equal(batch.results[2].error.detail.baselineFrom, "b");
-  assert.equal(batch.results[2].error.detail.reason, "BASELINE_REFERENCE_CYCLE");
+  const groupA = result.results[0];
+  assert.ok(groupA.stats.breaking >= 1);
+  assert.ok(groupA.stats.warnings >= 1);
+  assert.equal(result.summary.breaking, groupA.stats.breaking);
+  assert.equal(result.summary.warnings, groupA.stats.warnings);
+  assert.equal(result.summary.nonBreaking, groupA.stats.nonBreaking);
 });
 
-test("baselineFrom pointing to a missing id is a not-found error", () => {
-  const batch = diffBatch({
-    items: [{ id: "a", baselineFrom: "ghost", candidate: candidateAdded }],
-  });
-  assert.equal(batch.results[0].error.code, "BASELINE_REFERENCE_NOT_FOUND");
-  assert.equal(batch.results[0].error.detail.baselineFrom, "ghost");
-});
-
-test("baselineFrom pointing to a duplicate id is an ambiguous-reference error", () => {
-  const batch = diffBatch({
-    items: [
-      directItem("dup", base, candidateAdded),
-      directItem("dup", base, candidateAdded),
-      { id: "ref", baselineFrom: "dup", candidate: candidateAdded },
-    ],
-  });
-  assert.equal(batch.results[2].status, "error");
-  assert.equal(batch.results[2].error.code, "BASELINE_REFERENCE_AMBIGUOUS");
-  assert.equal(batch.results[0].status, "success");
-  assert.equal(batch.results[1].status, "success");
-});
-
-test("providing both baseline and baselineFrom is a conflict", () => {
-  const batch = diffBatch({
-    items: [{ id: "a", baseline: base, baselineFrom: "b", candidate: candidateAdded }, directItem("b", base, candidateAdded)],
-  });
-  assert.equal(batch.results[0].error.code, "BASELINE_CONFLICT");
-  assert.equal(batch.results[1].status, "success");
-});
-
-test("missing both baseline and baselineFrom is an error", () => {
-  const batch = diffBatch({ items: [{ id: "a", candidate: candidateAdded }] });
-  assert.equal(batch.results[0].error.code, "BASELINE_MISSING");
-});
-
-test("missing candidate is isolated as CANDIDATE_MISSING while its baseline still serves dependents", () => {
-  const batch = diffBatch({
-    items: [
-      { id: "provider", baseline: base },
-      { id: "dependent", baselineFrom: "provider", candidate: candidateAdded },
-    ],
-  });
-  assert.equal(batch.results[0].status, "error");
-  assert.equal(batch.results[0].error.code, "CANDIDATE_MISSING");
-  assert.equal(batch.results[1].status, "success");
-  assert.deepEqual(batch.results[1].result, diffSpecifications(base, candidateAdded));
-});
-
-test("a target with an unresolvable baseline propagates BASELINE_DEPENDENCY_FAILED only to its dependents", () => {
-  const batch = diffBatch({
-    items: [
-      { id: "broken", baselineFrom: "nowhere", candidate: candidateAdded },
-      { id: "dependent", baselineFrom: "broken", candidate: candidateAdded },
-      directItem("unrelated", base, candidateAdded),
-    ],
-  });
-  assert.equal(batch.results[0].error.code, "BASELINE_REFERENCE_NOT_FOUND");
-  assert.equal(batch.results[1].error.code, "BASELINE_DEPENDENCY_FAILED");
-  assert.equal(batch.results[1].error.detail.reason, "BASELINE_REFERENCE_NOT_FOUND");
-  assert.equal(batch.results[2].status, "success");
-});
-
-test("results are returned in request order and ids are stable", () => {
-  const batch = diffBatch({
-    items: [
-      directItem("z", base, candidateAdded),
-      { id: "a", baselineFrom: "z", candidate: candidateRemovedOp },
-      directItem("m", breakingBase, candidateRemovedOp),
-    ],
-  });
-  assert.deepEqual(batch.results.map((r) => r.id), ["z", "a", "m"]);
-});
-
-test("summary aggregates only successful groups", () => {
-  const batch = diffBatch({
-    items: [
-      directItem("ok", breakingBase, candidateRemovedOp),
-      { id: "bad", baselineFrom: "missing", candidate: candidateAdded },
-      directItem("added", base, candidateAdded),
-    ],
-  });
-  assert.equal(batch.summary.total, 3);
-  assert.equal(batch.summary.succeeded, 2);
-  assert.equal(batch.summary.failed, 1);
-  const expectedBreak = diffSpecifications(breakingBase, candidateRemovedOp).stats.breaking;
-  const expectedNonBreak = diffSpecifications(base, candidateAdded).stats.nonBreaking;
-  assert.equal(batch.summary.breaking, expectedBreak);
-  assert.equal(batch.summary.nonBreaking, expectedNonBreak);
-});
-
-test("repeated batch analysis yields identical output", () => {
-  const payload = {
-    items: [
-      directItem("z", base, candidateAdded),
-      { id: "a", baselineFrom: "z", candidate: candidateRemovedOp },
-      directItem("m", breakingBase, candidateRemovedOp),
+test("produces identical output for repeated identical batch requests", () => {
+  const input = {
+    jobs: [
+      { id: "one", ...simplePair({ "/pets": { get: { responses: { 200: {} } } } }, {}) },
+      { id: "two", ...simplePair() },
+      { id: "three", ...simplePair({}, { "/new": { get: { responses: { 200: {} } } } }) },
     ],
   };
-  assert.equal(JSON.stringify(diffBatch(payload)), JSON.stringify(diffBatch(payload)));
+  const first = JSON.stringify(diffBatch(input));
+  const second = JSON.stringify(diffBatch(input));
+  assert.equal(first, second);
 });
 
-test("input items and documents are not mutated", () => {
-  const item = directItem("a", base, candidateAdded);
-  const reuse = { id: "b", baselineFrom: "a", candidate: candidateAdded };
-  const payload = { items: [item, reuse] };
-  const snapshot = structuredClone(payload);
-  diffBatch(payload);
-  assert.deepEqual(payload, snapshot);
+test("does not mutate the input jobs", () => {
+  const input = { jobs: [{ id: "keep", ...simplePair() }] };
+  const snapshot = structuredClone(input);
+  diffBatch(input);
+  assert.deepEqual(input, snapshot);
 });
 
-test("items without an explicit id fall back to their index and can be referenced", () => {
-  const batch = diffBatch({
-    items: [
-      directItem(0, base, candidateAdded),
-      { baselineFrom: "0", candidate: candidateAdded },
+test("baselineFrom single-level reuse produces identical result to direct baseline", () => {
+  const baseline = baselineDoc({ "/pets": { get: { responses: { 200: {} } } } });
+  const candidate = candidateDoc({ "/pets": { get: { responses: { 200: {} } } } });
+  const direct = diffBatch({ jobs: [{ id: "direct", baseline, candidate }] });
+  const reused = diffBatch({
+    jobs: [
+      { id: "base", baseline, candidate: candidateDoc({}) },
+      { id: "reused", baselineFrom: "base", candidate },
     ],
   });
-  assert.deepEqual(batch.results.map((r) => r.id), ["0", "1"]);
-  assert.equal(batch.results[1].status, "success");
+  const directGroup = direct.results[0];
+  const reusedGroup = reused.results.find((g) => g.id === "reused");
+  assert.equal(reusedGroup.status, "success");
+  assert.equal(JSON.stringify(directGroup.breaking), JSON.stringify(reusedGroup.breaking));
+  assert.equal(JSON.stringify(directGroup.nonBreaking), JSON.stringify(reusedGroup.nonBreaking));
+  assert.equal(JSON.stringify(directGroup.warnings), JSON.stringify(reusedGroup.warnings));
+  assert.deepEqual(directGroup.stats, reusedGroup.stats);
+});
+
+test("baselineFrom supports multi-level transitive reuse", () => {
+  const baseline = baselineDoc({ "/old": { get: { responses: { 200: {} } } } });
+  const candidate = candidateDoc({});
+  const result = diffBatch({
+    jobs: [
+      { id: "root", baseline, candidate: candidateDoc({}) },
+      { id: "mid", baselineFrom: "root", candidate: candidateDoc({}) },
+      { id: "leaf", baselineFrom: "mid", candidate },
+    ],
+  });
+  const leaf = result.results.find((g) => g.id === "leaf");
+  assert.equal(leaf.status, "success");
+  assert.ok(leaf.breaking.some((i) => i.ruleCode === "PATH_REMOVED"));
+  assert.equal(result.summary.succeeded, 3);
+});
+
+test("baselineFrom resolves forward references", () => {
+  const baseline = baselineDoc({ "/x": { get: { responses: { 200: {} } } } });
+  const candidate = candidateDoc({});
+  const result = diffBatch({
+    jobs: [
+      { id: "forward", baselineFrom: "later", candidate },
+      { id: "later", baseline, candidate: candidateDoc({}) },
+    ],
+  });
+  assert.equal(result.results[0].id, "forward");
+  assert.equal(result.results[0].status, "success");
+  assert.ok(result.results[0].breaking.some((i) => i.ruleCode === "PATH_REMOVED"));
+});
+
+test("baselineFrom reports BASELINE_CONFLICT when both baseline and baselineFrom are present", () => {
+  const result = diffBatch({
+    jobs: [{ id: "x", baseline: baselineDoc(), baselineFrom: "y", candidate: candidateDoc() }],
+  });
+  assert.equal(result.results[0].status, "error");
+  assert.equal(result.results[0].errorCode, errorCodes.BASELINE_CONFLICT);
+  assert.equal(result.summary.failed, 1);
+});
+
+test("baselineFrom reports BASELINE_MISSING when neither is present", () => {
+  const result = diffBatch({ jobs: [{ id: "x", candidate: candidateDoc() }] });
+  assert.equal(result.results[0].status, "error");
+  assert.equal(result.results[0].errorCode, errorCodes.BASELINE_MISSING);
+});
+
+test("baselineFrom reports BASELINE_REF_NOT_FOUND for missing target id", () => {
+  const result = diffBatch({
+    jobs: [{ id: "x", baselineFrom: "nonexistent", candidate: candidateDoc() }],
+  });
+  assert.equal(result.results[0].errorCode, errorCodes.BASELINE_REF_NOT_FOUND);
+  assert.equal(result.results[0].ref, "nonexistent");
+});
+
+test("baselineFrom reports BASELINE_CIRCULAR for direct cycles", () => {
+  const result = diffBatch({
+    jobs: [
+      { id: "a", baselineFrom: "b", candidate: candidateDoc() },
+      { id: "b", baselineFrom: "a", candidate: candidateDoc() },
+    ],
+  });
+  const codes = result.results.map((g) => g.errorCode);
+  assert.ok(codes.includes(errorCodes.BASELINE_CIRCULAR));
+  assert.ok(result.results.every((g) => g.status === "error"));
+  const cycleNode = result.results.find((g) => g.errorCode === errorCodes.BASELINE_CIRCULAR);
+  assert.ok(Array.isArray(cycleNode.chain));
+});
+
+test("baselineFrom reports BASELINE_CIRCULAR for multi-node cycles", () => {
+  const result = diffBatch({
+    jobs: [
+      { id: "a", baselineFrom: "b", candidate: candidateDoc() },
+      { id: "b", baselineFrom: "c", candidate: candidateDoc() },
+      { id: "c", baselineFrom: "a", candidate: candidateDoc() },
+    ],
+  });
+  assert.ok(result.results.some((g) => g.errorCode === errorCodes.BASELINE_CIRCULAR));
+  assert.equal(result.summary.succeeded, 0);
+  assert.equal(result.summary.failed, 3);
+});
+
+test("baselineFrom propagates BASELINE_REF_FAILED when the target itself fails structurally", () => {
+  const result = diffBatch({
+    jobs: [
+      { id: "broken" },
+      { id: "dependent", baselineFrom: "broken", candidate: candidateDoc() },
+      { id: "ok", baseline: baselineDoc(), candidate: candidateDoc() },
+    ],
+  });
+  const dep = result.results.find((g) => g.id === "dependent");
+  assert.equal(dep.status, "error");
+  assert.equal(dep.errorCode, errorCodes.BASELINE_REF_FAILED);
+  assert.equal(dep.cause, errorCodes.BASELINE_MISSING);
+  assert.equal(result.results.find((g) => g.id === "ok").status, "success");
+  assert.equal(result.summary.succeeded, 1);
+  assert.equal(result.summary.failed, 2);
+});
+
+test("baselineRef_FAILED propagates through multi-level dependency chains", () => {
+  const result = diffBatch({
+    jobs: [
+      { id: "broken" },
+      { id: "mid", baselineFrom: "broken", candidate: candidateDoc() },
+      { id: "leaf", baselineFrom: "mid", candidate: candidateDoc() },
+    ],
+  });
+  const leaf = result.results.find((g) => g.id === "leaf");
+  assert.equal(leaf.errorCode, errorCodes.BASELINE_REF_FAILED);
+  assert.equal(result.summary.failed, 3);
+});
+
+test("cycle does not block unrelated items in the same batch", () => {
+  const result = diffBatch({
+    jobs: [
+      { id: "a", baselineFrom: "b", candidate: candidateDoc() },
+      { id: "b", baselineFrom: "a", candidate: candidateDoc() },
+      { id: "independent", baseline: baselineDoc({ "/x": {} }), candidate: candidateDoc({}) },
+    ],
+  });
+  assert.equal(result.summary.failed, 2);
+  assert.equal(result.summary.succeeded, 1);
+  assert.equal(result.results[2].status, "success");
+});
+
+test("duplicate id in batch fails all groups with DUPLICATE_ID", () => {
+  const result = diffBatch({
+    jobs: [
+      { id: "same", baseline: baselineDoc(), candidate: candidateDoc() },
+      { id: "same", baseline: baselineDoc(), candidate: candidateDoc() },
+    ],
+  });
+  assert.ok(result.results.every((g) => g.errorCode === errorCodes.DUPLICATE_ID));
+  assert.equal(result.summary.failed, 2);
+});
+
+test("missing candidate returns CANDIDATE_MISSING", () => {
+  const result = diffBatch({ jobs: [{ id: "x", baseline: baselineDoc() }] });
+  assert.equal(result.results[0].errorCode, errorCodes.CANDIDATE_MISSING);
+});
+
+test("reused baseline does not mutate the source document", () => {
+  const baseline = baselineDoc({ "/pets": { get: { responses: { 200: {} } } } });
+  const input = {
+    jobs: [
+      { id: "base", baseline, candidate: candidateDoc({}) },
+      { id: "reused", baselineFrom: "base", candidate: candidateDoc({}) },
+    ],
+  };
+  const snapshot = structuredClone(input);
+  diffBatch(input);
+  assert.deepEqual(input, snapshot);
 });

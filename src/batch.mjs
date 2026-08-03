@@ -1,202 +1,205 @@
 import { diffSpecifications } from "./diff.mjs";
 
-function isObject(value) {
+function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function emptyResult() {
-  return { breaking: [], nonBreaking: [], warnings: [], stats: { breaking: 0, nonBreaking: 0, warnings: 0 } };
-}
-
-function makeError(code, message, detail) {
-  return detail ? { code, message, detail } : { code, message };
-}
-
-function stableId(item, index) {
-  if (item && (typeof item.id === "string" || typeof item.id === "number")) return String(item.id);
+function resolveJobId(job, index) {
+  if (isPlainObject(job) && (typeof job.id === "string" || typeof job.id === "number")) {
+    return String(job.id);
+  }
   return String(index);
 }
 
-function referenceKey(value) {
-  if (typeof value === "string" || typeof value === "number") return String(value);
-  return null;
+export const errorCodes = Object.freeze({
+  INVALID_JOB: "INVALID_JOB",
+  DUPLICATE_ID: "DUPLICATE_ID",
+  BASELINE_CONFLICT: "BASELINE_CONFLICT",
+  BASELINE_MISSING: "BASELINE_MISSING",
+  CANDIDATE_MISSING: "CANDIDATE_MISSING",
+  BASELINE_REF_NOT_FOUND: "BASELINE_REF_NOT_FOUND",
+  BASELINE_CIRCULAR: "BASELINE_CIRCULAR",
+  BASELINE_REF_FAILED: "BASELINE_REF_FAILED",
+  DIFF_FAILED: "DIFF_FAILED",
+});
+
+const errorMessages = Object.freeze({
+  INVALID_JOB: "任务项必须是对象",
+  DUPLICATE_ID: "批次内存在重复的 id",
+  BASELINE_CONFLICT: "不能同时提供 baseline 和 baselineFrom",
+  BASELINE_MISSING: "必须提供 baseline 或 baselineFrom 之一",
+  CANDIDATE_MISSING: "必须提供候选文档 candidate",
+  BASELINE_REF_NOT_FOUND: "baselineFrom 指向的 id 不存在",
+  BASELINE_CIRCULAR: "baselineFrom 依赖形成了环",
+  BASELINE_REF_FAILED: "baselineFrom 引用的目标未能解析基准",
+  DIFF_FAILED: "分析失败",
+});
+
+function makeError(id, code, extra = {}) {
+  const result = { id, status: "error", errorCode: code, error: errorMessages[code] ?? code };
+  for (const [key, value] of Object.entries(extra)) {
+    if (value !== undefined) result[key] = value;
+  }
+  return result;
 }
 
-function resolveBaselineGraph(rawItems, ids, idIndices) {
-  const n = rawItems.length;
-  const directError = new Array(n).fill(null);
-  const hasCandidate = new Array(n).fill(false);
-  const targetIndex = new Array(n).fill(-1);
-
-  for (let i = 0; i < n; i += 1) {
-    const item = rawItems[i];
-    if (!isObject(item)) {
-      directError[i] = makeError("BASELINE_MISSING", "该组缺少可解析的基准文档");
-      continue;
-    }
-
-    const hasBaseline = isObject(item.baseline);
-    const fromKey = referenceKey(item.baselineFrom);
-    hasCandidate[i] = isObject(item.candidate);
-
-    if (hasBaseline && fromKey !== null) {
-      directError[i] = makeError("BASELINE_CONFLICT", "不能同时提供 baseline 与 baselineFrom", {
-        baselineFrom: item.baselineFrom,
-      });
-      continue;
-    }
-    if (!hasBaseline && fromKey === null) {
-      directError[i] = makeError("BASELINE_MISSING", "必须提供 baseline 或 baselineFrom 之一");
-      continue;
-    }
-    if (fromKey !== null) {
-      const indices = idIndices.get(fromKey);
-      if (!indices) {
-        directError[i] = makeError("BASELINE_REFERENCE_NOT_FOUND", "baselineFrom 指向的 item 不存在", {
-          baselineFrom: fromKey,
-        });
-        continue;
-      }
-      if (indices.length > 1) {
-        directError[i] = makeError("BASELINE_REFERENCE_AMBIGUOUS", "baselineFrom 指向的 id 不唯一", {
-          baselineFrom: fromKey,
-        });
-        continue;
-      }
-      if (indices[0] === i) {
-        directError[i] = makeError("BASELINE_REFERENCE_CYCLE", "baselineFrom 不能引用自身", {
-          cycle: [ids[i], ids[i]],
-        });
-        continue;
-      }
-      targetIndex[i] = indices[0];
-    }
+function buildIdIndex(jobs) {
+  const indexById = new Map();
+  for (let i = 0; i < jobs.length; i += 1) {
+    const id = resolveJobId(jobs[i], i);
+    if (indexById.has(id)) return { error: { index: i, id } };
+    indexById.set(id, i);
   }
+  return { indexById };
+}
 
-  const baselineError = new Array(n).fill(null);
-  const baselineValue = new Array(n).fill(undefined);
-  const state = new Array(n).fill(0);
+function structuralValidation(jobs, indexById) {
+  const outcomes = new Array(jobs.length);
+  for (let i = 0; i < jobs.length; i += 1) {
+    const job = jobs[i];
+    const id = resolveJobId(job, i);
+    if (!isPlainObject(job)) {
+      outcomes[i] = { kind: "error", code: errorCodes.INVALID_JOB };
+      continue;
+    }
+    const hasBaseline = "baseline" in job;
+    const hasFrom = "baselineFrom" in job;
+    if (hasBaseline && hasFrom) {
+      outcomes[i] = { kind: "error", code: errorCodes.BASELINE_CONFLICT };
+      continue;
+    }
+    if (!hasBaseline && !hasFrom) {
+      outcomes[i] = { kind: "error", code: errorCodes.BASELINE_MISSING };
+      continue;
+    }
+    if (hasBaseline && !isPlainObject(job.baseline)) {
+      outcomes[i] = { kind: "error", code: errorCodes.BASELINE_MISSING, detail: "baseline 必须是对象" };
+      continue;
+    }
+    if (hasFrom) {
+      if (typeof job.baselineFrom !== "string" && typeof job.baselineFrom !== "number") {
+        outcomes[i] = { kind: "error", code: errorCodes.BASELINE_REF_NOT_FOUND, detail: "baselineFrom 必须是字符串或数字" };
+        continue;
+      }
+      const targetId = String(job.baselineFrom);
+      if (!indexById.has(targetId)) {
+        outcomes[i] = { kind: "error", code: errorCodes.BASELINE_REF_NOT_FOUND, ref: targetId };
+        continue;
+      }
+    }
+    if (!isPlainObject(job.candidate)) {
+      outcomes[i] = { kind: "error", code: errorCodes.CANDIDATE_MISSING };
+      continue;
+    }
+    outcomes[i] = { kind: "valid" };
+  }
+  return outcomes;
+}
+
+function resolveBaselines(jobs, outcomes, indexById) {
+  const baselineByIndex = new Array(jobs.length);
+  const statusByIndex = new Array(jobs.length);
 
   function resolve(index, stack) {
-    if (state[index] === 2) return;
-    if (state[index] === 1) {
-      const cycleStart = stack.indexOf(index);
-      const cycle = stack.slice(cycleStart).map((itemIndex) => ids[itemIndex]);
-      cycle.push(ids[index]);
-      for (let k = cycleStart; k < stack.length; k += 1) {
-        const member = stack[k];
-        baselineError[member] = makeError("BASELINE_REFERENCE_CYCLE", "baselineFrom 引用形成了环", { cycle });
-        state[member] = 2;
-      }
-      return;
+    if (statusByIndex[index] !== undefined) return statusByIndex[index];
+    const outcome = outcomes[index];
+    if (outcome.kind === "error") {
+      statusByIndex[index] = { kind: "error", code: outcome.code, detail: outcome.detail, ref: outcome.ref };
+      return statusByIndex[index];
     }
-
-    if (directError[index]) {
-      baselineError[index] = directError[index];
-      state[index] = 2;
-      return;
+    const job = jobs[index];
+    if ("baseline" in job) {
+      baselineByIndex[index] = job.baseline;
+      statusByIndex[index] = { kind: "resolved" };
+      return statusByIndex[index];
     }
-
-    const item = rawItems[index];
-    if (isObject(item.baseline)) {
-      baselineValue[index] = item.baseline;
-      state[index] = 2;
-      return;
+    if (stack.has(index)) {
+      const chain = [...stack, index].map((i) => resolveJobId(jobs[i], i));
+      statusByIndex[index] = { kind: "error", code: errorCodes.BASELINE_CIRCULAR, chain };
+      return statusByIndex[index];
     }
-
-    const target = targetIndex[index];
-    state[index] = 1;
-    stack.push(index);
-    resolve(target, stack);
-    stack.pop();
-
-    if (baselineError[index]) {
-      state[index] = 2;
-      return;
-    }
-    if (baselineError[target]) {
-      baselineError[index] = makeError("BASELINE_DEPENDENCY_FAILED", "baselineFrom 引用的目标组无法提供基准", {
-        baselineFrom: ids[target],
-        reason: baselineError[target].code,
-      });
+    const targetId = String(job.baselineFrom);
+    const nextStack = new Set(stack);
+    nextStack.add(index);
+    const targetIndex = indexById.get(targetId);
+    const targetStatus = resolve(targetIndex, nextStack);
+    if (statusByIndex[index] !== undefined) return statusByIndex[index];
+    if (targetStatus.kind === "resolved") {
+      baselineByIndex[index] = baselineByIndex[targetIndex];
+      statusByIndex[index] = { kind: "resolved" };
     } else {
-      baselineValue[index] = baselineValue[target];
+      baselineByIndex[index] = undefined;
+      statusByIndex[index] = {
+        kind: "error",
+        code: errorCodes.BASELINE_REF_FAILED,
+        ref: targetId,
+        cause: targetStatus.code,
+      };
     }
-    state[index] = 2;
+    return statusByIndex[index];
   }
 
-  for (let i = 0; i < n; i += 1) resolve(i, []);
-
-  return { baselineError, baselineValue, hasCandidate };
+  for (let i = 0; i < jobs.length; i += 1) resolve(i, new Set());
+  return { baselineByIndex, statusByIndex };
 }
 
-export function diffBatch(payload) {
-  const rawItems = Array.isArray(payload?.items) ? payload.items : [];
-  const n = rawItems.length;
-  const ids = rawItems.map(stableId);
-
-  const idIndices = new Map();
-  for (let i = 0; i < n; i += 1) {
-    const id = ids[i];
-    if (!idIndices.has(id)) idIndices.set(id, []);
-    idIndices.get(id).push(i);
+export function diffBatch(input) {
+  if (!isPlainObject(input) || !Array.isArray(input.jobs)) {
+    throw Object.assign(new Error("请求体必须包含 jobs 数组"), { statusCode: 422 });
   }
 
-  const { baselineError, baselineValue, hasCandidate } = resolveBaselineGraph(rawItems, ids, idIndices);
+  const jobs = input.jobs;
+  const results = new Array(jobs.length);
+  const summary = {
+    total: jobs.length,
+    succeeded: 0,
+    failed: 0,
+    breaking: 0,
+    nonBreaking: 0,
+    warnings: 0,
+  };
 
-  const results = [];
-  let succeeded = 0;
-  let failed = 0;
-  let totalBreaking = 0;
-  let totalNonBreaking = 0;
-  let totalWarnings = 0;
+  const idResult = buildIdIndex(jobs);
+  if (idResult.error) {
+    for (let i = 0; i < jobs.length; i += 1) {
+      results[i] = makeError(resolveJobId(jobs[i], i), errorCodes.DUPLICATE_ID);
+      summary.failed += 1;
+    }
+    return { results, summary };
+  }
+  const { indexById } = idResult;
 
-  for (let i = 0; i < n; i += 1) {
-    const id = ids[i];
+  const outcomes = structuralValidation(jobs, indexById);
+  const { baselineByIndex, statusByIndex } = resolveBaselines(jobs, outcomes, indexById);
 
-    if (baselineError[i]) {
-      failed += 1;
-      results.push({ id, status: "error", error: baselineError[i], result: emptyResult() });
+  for (let i = 0; i < jobs.length; i += 1) {
+    const id = resolveJobId(jobs[i], i);
+    const outcome = outcomes[i];
+    if (outcome.kind === "error") {
+      results[i] = makeError(id, outcome.code, { detail: outcome.detail, ref: outcome.ref });
+      summary.failed += 1;
       continue;
     }
-    if (!hasCandidate[i]) {
-      failed += 1;
-      results.push({
-        id,
-        status: "error",
-        error: makeError("CANDIDATE_MISSING", "该组缺少 candidate 文档对象"),
-        result: emptyResult(),
-      });
+    const status = statusByIndex[i];
+    if (status.kind === "error") {
+      results[i] = makeError(id, status.code, { ref: status.ref, cause: status.cause, chain: status.chain });
+      summary.failed += 1;
       continue;
     }
 
     try {
-      const result = diffSpecifications(baselineValue[i], rawItems[i].candidate);
-      succeeded += 1;
-      totalBreaking += result.stats.breaking;
-      totalNonBreaking += result.stats.nonBreaking;
-      totalWarnings += result.stats.warnings;
-      results.push({ id, status: "success", result });
+      const result = diffSpecifications(baselineByIndex[i], jobs[i].candidate);
+      results[i] = { id, status: "success", ...result };
+      summary.succeeded += 1;
+      summary.breaking += result.stats.breaking;
+      summary.nonBreaking += result.stats.nonBreaking;
+      summary.warnings += result.stats.warnings;
     } catch (error) {
-      failed += 1;
-      results.push({
-        id,
-        status: "error",
-        error: makeError("ANALYSIS_FAILED", error?.message ?? "分析过程中发生错误"),
-        result: emptyResult(),
-      });
+      const message = error && error.message ? error.message : undefined;
+      results[i] = makeError(id, errorCodes.DIFF_FAILED, message ? { detail: message } : undefined);
+      summary.failed += 1;
     }
   }
 
-  return {
-    results,
-    summary: {
-      total: n,
-      succeeded,
-      failed,
-      breaking: totalBreaking,
-      nonBreaking: totalNonBreaking,
-      warnings: totalWarnings,
-    },
-  };
+  return { results, summary };
 }

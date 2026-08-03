@@ -37,24 +37,10 @@ function directionOfPointer(pointer) {
   return op.direction;
 }
 
-function pathLevelContext(pointer) {
+function enclosingOperationPointer(pointer) {
   const segments = decodeJsonPointer(pointer);
   if (segments.length < 3 || segments[0] !== "paths") return null;
-  if (segments[2] === "parameters") {
-    return {
-      pointer: toHashPointer(["paths", segments[1]]),
-      path: segments[1],
-      direction: "request",
-    };
-  }
-  if (segments.length === 2) {
-    return {
-      pointer: toHashPointer(["paths", segments[1]]),
-      path: segments[1],
-      direction: "unknown",
-    };
-  }
-  return null;
+  return toHashPointer(["paths", segments[1], segments[2]]);
 }
 
 export function buildUnitReverse(edges) {
@@ -94,27 +80,16 @@ export function findAffectedOperations(changedPointer, reverseGraphOrEdges, opti
         parent.set(caller, current);
 
         if (caller.startsWith("#/paths/")) {
-          const context = operationContextFromPointer(caller);
-          const pathLevel = pathLevelContext(caller);
-          if (context && !results.has(caller)) {
+          const opPointer = enclosingOperationPointer(caller);
+          if (opPointer && !results.has(caller)) {
+            const context = operationContextFromPointer(caller);
             const chain = buildChain(startUnit, caller, parent);
             results.set(caller, {
-              pointer: context.pointer,
+              pointer: opPointer,
               touchPoint: caller,
               path: context.path,
               method: context.method,
               direction: directionOfPointer(caller),
-              chain,
-              chainLabels: chain.map(describePointer),
-            });
-          } else if (pathLevel && !results.has(caller)) {
-            const chain = buildChain(startUnit, caller, parent);
-            results.set(caller, {
-              pointer: pathLevel.pointer,
-              touchPoint: caller,
-              path: pathLevel.path,
-              method: null,
-              direction: pathLevel.direction,
               chain,
               chainLabels: chain.map(describePointer),
             });
