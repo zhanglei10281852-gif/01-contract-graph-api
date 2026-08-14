@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
 import { diffSpecifications } from "./diff.mjs";
+import { diffBatch } from "./batch.mjs";
 import { readJson, sendJson } from "./http.mjs";
 
 export function createApp() {
@@ -12,6 +13,14 @@ export function createApp() {
         const { baseline, candidate } = await readJson(request);
         if (!baseline || !candidate) return sendJson(response, 422, { error: "必须同时提供基准文档和候选文档" });
         return sendJson(response, 200, diffSpecifications(baseline, candidate));
+      } catch (error) {
+        return sendJson(response, error.statusCode ?? 500, { error: error.message });
+      }
+    }
+    if (request.method === "POST" && request.url === "/api/diff/batch") {
+      try {
+        const body = await readJson(request, 10_000_000);
+        return sendJson(response, 200, diffBatch(body));
       } catch (error) {
         return sendJson(response, error.statusCode ?? 500, { error: error.message });
       }
